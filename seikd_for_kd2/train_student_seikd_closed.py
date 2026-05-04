@@ -1,19 +1,24 @@
 # ============================================================
-# train_student_seikd_closed.py - 在 KD_2 调参环境下跑 SeIKD baseline
+# train_student_seikd_closed.py - 在 KD_2 调参环境下复现 SeIKD baseline
 #
 # 放置位置: KD_2/train_student_seikd_closed.py
 #
-# 与 train_student_elot_closed.py 的区别:
-#   - 删除 ELOT/PCA 投影层 / FitNet ConvReg 预训练
-#   - 损失改为 SeIKD 论文版: γ · CE + α · KL[sinkhorn(s), sinkhorn(t)]
-#   - 教师 logits 用 class_indices 切到 K=20 维 (兼容任意子集)
+# 总损失:  L = γ · CE + β_feat · FitNet + α · KL[sinkhorn(s), sinkhorn(t)]
+#
+# 复现策略:
+#   - γ, β_feat, hint_layer, init_epochs 给固定的合理默认值, 不参与调参
+#   - 调参口仅暴露与 SeIKD 损失相关的超参:
+#       --alpha           SeIKD KL 损失权重
+#       --kd_T            DistillKL 温度
+#       --sinkhorn_eps    Sinkhorn 熵正则系数 ε  (SeIKD 默认 4)
+#       --sinkhorn_iters  Sinkhorn 迭代次数      (SeIKD 默认 5)
 #
 # 使用方法:
 #   python train_student_seikd_closed.py \
-#       --path_t ./save/models/ResNet50_cifar100_.../ResNet50_best.pth \
+#       --path_t ./save/models/<teacher>/<teacher>_best.pth \
 #       --model_s resnet14 \
 #       --subset_id 0 \
-#       --gamma 1.0 --alpha 1.0 --kd_T 4
+#       --alpha 1.0 --kd_T 4 --sinkhorn_eps 4.0 --sinkhorn_iters 5
 # ============================================================
 
 from __future__ import print_function
@@ -33,13 +38,18 @@ import torch.backends.cudnn as cudnn
 import tensorboard_logger as tb_logger
 
 from models import model_dict
+from models.util import ConvReg
 from dataset.cifar100_subset import get_cifar100_closed_subset_dataloaders
 from dataset.cifar100_subset import CLASSES_PER_SUBSET
 from helper.util import adjust_learning_rate
 from helper.loops import validate
 
 from distiller_zoo.SeIKD_closed import DistillKL
-from helper.train_seikd_closed import train_distill_seikd_closed
+from distiller_zoo.FitNet import HintLoss
+from helper.train_seikd_closed import (
+    train_distill_seikd_closed,
+    pretrain_conv_reg,
+)
 
 
 def set_random_seed(seed, deterministic=False):
@@ -72,7 +82,7 @@ def load_teacher(model_path, n_cls):
 
 def parse_option():
     hostname = socket.gethostname()
-    parser = argparse.ArgumentParser('SeIKD 闭集蒸馏 baseline')
+    parser = argparse.ArgumentParser('SeIKD + FitNet 闭集蒸馏 baseline 复现')
 
     # ==================== 训练基础参数 ====================
     parser.add_argument('--print_freq', type=int, default=100)
@@ -80,6 +90,8 @@ def parse_option():
     parser.add_argument('--batch_size', type=int, default=64)
     parser.add_argument('--num_workers', type=int, default=8)
     parser.add_argument('--epochs', type=int, default=240)
+    parser.add_argument('--init_epochs', type=int, default=30,
+                        help='ConvReg 预训练轮数 (FitNet 两阶段)')
 
     # ==================== 优化器参数 ====================
     parser.add_argument('--learning_rate', type=float, default=0.05)
@@ -99,16 +111,26 @@ def parse_option():
                                  'ResNet50', 'MobileNetV2'])
     parser.add_argument('--path_t', type=str, required=True)
 
-    # ==================== 闭集子集参数 ====================
+    # ==================== 闭集子集 (0..4 分别对应 0-19, 20-39, ...) ====================
     parser.add_argument('--subset_id', type=int, default=0, choices=[0, 1, 2, 3, 4])
 
-    # ==================== SeIKD 损失权重 (γ * CE + α * KL) ====================
+    # ==================== 固定项 (不参与调参, 给合理默认值) ====================
     parser.add_argument('-r', '--gamma', type=float, default=1.0,
-                        help='分类损失权重')
+                        help='分类损失权重 (固定)')
+    parser.add_argument('--beta_feat', type=float, default=100.0,
+                        help='FitNet 特征对齐损失权重 (固定)')
+    parser.add_argument('--hint_layer', type=int, default=4, choices=[0, 1, 2, 3, 4],
+                        help='FitNet 对齐层索引 (默认最深层)')
+
+    # ==================== SeIKD 损失调参口 ====================
     parser.add_argument('-a', '--alpha', type=float, default=1.0,
-                        help='SeIKD KL 散度损失权重')
+                        help='SeIKD KL 散度损失权重 (调参)')
     parser.add_argument('--kd_T', type=float, default=4.0,
-                        help='KD 蒸馏温度 (DistillKL)')
+                        help='DistillKL 蒸馏温度 (调参)')
+    parser.add_argument('--sinkhorn_eps', type=float, default=4.0,
+                        help='Sinkhorn 熵正则系数 ε, SeIKD 默认 4 (调参)')
+    parser.add_argument('--sinkhorn_iters', type=int, default=5,
+                        help='Sinkhorn 迭代次数, SeIKD 默认 5 (调参)')
 
     # ==================== 其他 ====================
     parser.add_argument('--trial', type=str, default='1')
@@ -123,9 +145,10 @@ def parse_option():
     opt.lr_decay_epochs = [int(x) for x in opt.lr_decay_epochs.split(',')]
 
     opt.model_name = (
-        'S:{}_T:{}_seikd_closed_sub{}_r:{}_a:{}_T:{}_trial:{}'.format(
+        'S:{}_T:{}_seikd_closed_sub{}_a:{}_T:{}_eps:{}_it:{}_trial:{}'.format(
             opt.model_s, opt.model_t, opt.subset_id,
-            opt.gamma, opt.alpha, opt.kd_T, opt.trial
+            opt.alpha, opt.kd_T, opt.sinkhorn_eps, opt.sinkhorn_iters,
+            opt.trial
         )
     )
 
@@ -152,50 +175,63 @@ def main():
     logger = tb_logger.Logger(logdir=opt.tb_folder, flush_secs=2)
 
     # ==================== 加载数据 ====================
-    if opt.dataset == 'cifar100':
-        train_loader, val_loader, n_data, class_indices = \
-            get_cifar100_closed_subset_dataloaders(
-                subset_id=opt.subset_id,
-                batch_size=opt.batch_size,
-                num_workers=opt.num_workers
-            )
-        num_classes_student = CLASSES_PER_SUBSET  # 20
-        num_classes_teacher = 100
-    else:
-        raise NotImplementedError(opt.dataset)
+    train_loader, val_loader, n_data, class_indices = \
+        get_cifar100_closed_subset_dataloaders(
+            subset_id=opt.subset_id,
+            batch_size=opt.batch_size,
+            num_workers=opt.num_workers,
+        )
+    num_classes_student = CLASSES_PER_SUBSET  # 20
+    num_classes_teacher = 100
 
-    # 让训练循环能拿到这两个量
     opt.num_classes_student = num_classes_student
-    opt.class_indices = class_indices
 
     # ==================== 创建模型 ====================
     model_t = load_teacher(opt.path_t, num_classes_teacher)
     model_s = model_dict[opt.model_s](num_classes=num_classes_student)
 
+    # ==================== 探测特征维度并构建 ConvReg ====================
+    data_dummy = torch.randn(2, 3, 32, 32)
+    model_t.eval()
+    model_s.eval()
+    feat_t, _ = model_t(data_dummy, is_feat=True)
+    feat_s, _ = model_s(data_dummy, is_feat=True)
+    s_shape = feat_s[opt.hint_layer].shape
+    t_shape = feat_t[opt.hint_layer].shape
+    conv_reg = ConvReg(s_shape, t_shape)
+
     print("\n" + "=" * 60)
-    print("SeIKD baseline 配置:")
+    print("SeIKD + FitNet baseline 配置:")
     print("  教师: {} (100 类)".format(opt.model_t))
     print("  学生: {} ({} 类)".format(opt.model_s, num_classes_student))
-    print("  子集: {} → 类别 {}~{}".format(
-        opt.subset_id, class_indices[0], class_indices[-1]))
-    print("  损失: gamma={} * CE + alpha={} * KL[sinkhorn(s), sinkhorn(t)]  T={}".format(
-        opt.gamma, opt.alpha, opt.kd_T))
+    print("  子集 {}: 教师 logits 切片 [:, {}:{}]".format(
+        opt.subset_id, opt.subset_id * 20, opt.subset_id * 20 + 20))
+    print("  FitNet hint_layer={}  s_shape={} → t_shape={}  init_epochs={}".format(
+        opt.hint_layer, tuple(s_shape), tuple(t_shape), opt.init_epochs))
+    print("  损失: {} * CE + {} * FitNet + {} * KL[sinkhorn]".format(
+        opt.gamma, opt.beta_feat, opt.alpha))
+    print("  SeIKD: T={} ε={} iters={}".format(
+        opt.kd_T, opt.sinkhorn_eps, opt.sinkhorn_iters))
     print("=" * 60 + "\n")
 
     # ==================== 组装模块列表 ====================
     module_list = nn.ModuleList([])
     module_list.append(model_s)   # [0] 学生
+    module_list.append(conv_reg)  # [1] ConvReg
     module_list.append(model_t)   # [-1] 教师
 
     trainable_list = nn.ModuleList([])
     trainable_list.append(model_s)
+    trainable_list.append(conv_reg)
 
     # ==================== 损失函数 ====================
     criterion_cls = nn.CrossEntropyLoss()
     criterion_div = DistillKL(opt.kd_T)
+    criterion_hint = HintLoss()
     criterion_list = nn.ModuleList([])
-    criterion_list.append(criterion_cls)   # [0] 分类损失
-    criterion_list.append(criterion_div)   # [1] SeIKD KL 散度
+    criterion_list.append(criterion_cls)    # [0] CE
+    criterion_list.append(criterion_div)    # [1] SeIKD KL
+    criterion_list.append(criterion_hint)   # [2] FitNet HintLoss
 
     # ==================== 优化器 ====================
     optimizer = optim.SGD(
@@ -211,7 +247,20 @@ def main():
         criterion_list.cuda()
         cudnn.benchmark = True
 
-    # ==================== 训练 ====================
+    # ==================== 阶段 1: ConvReg 预训练 ====================
+    if opt.init_epochs > 0:
+        pretrain_conv_reg(
+            model_s=model_s,
+            model_t=model_t,
+            conv_reg=conv_reg,
+            train_loader=train_loader,
+            opt=opt,
+            logger=logger,
+            num_epochs=opt.init_epochs,
+            lr=opt.learning_rate,
+        )
+
+    # ==================== 阶段 2: 正式蒸馏 ====================
     for epoch in range(1, opt.epochs + 1):
         adjust_learning_rate(epoch, opt, optimizer)
         print("==> 训练中... Epoch {}/{}".format(epoch, opt.epochs))
@@ -223,24 +272,22 @@ def main():
         time2 = time.time()
         print('Epoch {}, 耗时 {:.2f}s'.format(epoch, time2 - time1))
 
-        # 评估
         test_acc, test_acc_top5, test_loss = validate(
             val_loader, model_s, criterion_cls, opt
         )
 
-        # 日志
         logger.log_value('train_acc', train_acc, epoch)
         logger.log_value('train_loss', train_loss, epoch)
         logger.log_value('test_acc', test_acc, epoch)
         logger.log_value('test_loss', test_loss, epoch)
         logger.log_value('test_acc_top5', test_acc_top5, epoch)
 
-        # 保存最佳
         if test_acc > best_acc:
             best_acc = test_acc
             state = {
                 'epoch': epoch,
                 'model': model_s.state_dict(),
+                'conv_reg': conv_reg.state_dict(),
                 'best_acc': best_acc,
                 'subset_id': opt.subset_id,
                 'class_indices': class_indices,
@@ -250,12 +297,12 @@ def main():
             print('保存最佳模型! Acc: {:.2f}%'.format(best_acc))
             torch.save(state, save_file)
 
-        # 定期 checkpoint
         if epoch % opt.save_freq == 0:
             print('==> 保存 checkpoint...')
             state = {
                 'epoch': epoch,
                 'model': model_s.state_dict(),
+                'conv_reg': conv_reg.state_dict(),
                 'accuracy': test_acc,
                 'optimizer': optimizer.state_dict(),
             }
@@ -264,8 +311,11 @@ def main():
             torch.save(state, save_file)
 
     print("\n训练完成! 最佳准确率: {:.2f}%".format(best_acc))
-
-    state = {'opt': opt, 'model': model_s.state_dict()}
+    state = {
+        'opt': opt,
+        'model': model_s.state_dict(),
+        'conv_reg': conv_reg.state_dict(),
+    }
     save_file = os.path.join(
         opt.save_folder, '{}_last.pth'.format(opt.model_s))
     torch.save(state, save_file)
